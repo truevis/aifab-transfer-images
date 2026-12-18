@@ -15,6 +15,8 @@ from transfer.locate import find_transferred_path
 from transfer.rename import destination_path
 from transfer.settings import TransferSettings
 
+FAIL_DETAIL_LIMIT = 8
+
 
 def verify_transfer(
     device: Any,
@@ -28,6 +30,8 @@ def verify_transfer(
     mismatch_count = 0
     verified_count = 0
     error_count = 0
+    fail_details = 0
+    fail_suppressed = 0
 
     for folder_name in folders:
         if is_cancelled(should_stop):
@@ -84,11 +88,15 @@ def verify_transfer(
 
             if dest is None:
                 missing_count += 1
-                yield TransferEvent(
-                    action="FAIL",
-                    source=phone_file.display_path,
-                    reason="missing at destination",
-                )
+                if fail_details < FAIL_DETAIL_LIMIT:
+                    fail_details += 1
+                    yield TransferEvent(
+                        action="FAIL",
+                        source=phone_file.display_path,
+                        reason="missing at destination",
+                    )
+                else:
+                    fail_suppressed += 1
                 continue
 
             if not _size_matches(dest, phone_file.size):
@@ -106,6 +114,13 @@ def verify_transfer(
         yield TransferEvent(
             action="VERIFY",
             source=f"DCIM/{folder_name} — {folder_ok}/{importable_count} files OK",
+        )
+
+    if fail_suppressed:
+        yield TransferEvent(
+            action="FAIL",
+            source=f"{fail_suppressed} more file(s) missing at destination",
+            reason="listed above; delete stays blocked until they are copied",
         )
 
     if missing_count == 0 and error_count == 0:

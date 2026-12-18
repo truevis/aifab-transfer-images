@@ -9,7 +9,13 @@ from typing import Any
 from transfer.events import TransferEvent
 from transfer.stop import ShouldStop, is_cancelled
 from transfer.filters import filter_reason
-from transfer.mtp_client import PhoneFile, delete_folder, iter_folder_files, resolve_folder_path
+from transfer.mtp_client import (
+    PhoneFile,
+    clear_folder_cache,
+    delete_folder,
+    iter_folder_files,
+    resolve_folder_path,
+)
 import mtp.win_access as win_access
 
 
@@ -39,6 +45,25 @@ def _scan_folder_files(
         except OSError:
             folder_files[folder_name] = []
     return folder_files
+
+
+def _remove_file_content(device: Any, phone_file: PhoneFile) -> None:
+    """Remove one phone file using its cached MTP handle when available."""
+    content = phone_file.content
+    if content is None:
+        content = win_access.get_content_from_device_path(device, phone_file.content_path)
+    if content is None:
+        raise FileNotFoundError(phone_file.content_path)
+    content.remove()
+
+
+def _remove_folder_content(device: Any, folder_name: str, folder_path: str) -> None:
+    """Remove a phone folder via a single recursive MTP delete when possible."""
+    folder = win_access.get_content_from_device_path(device, folder_path)
+    if folder is not None:
+        folder.remove()
+    else:
+        delete_folder(device, folder_name)
 
 
 def count_delete_files(device: Any, folders: list[str]) -> int:
@@ -92,7 +117,18 @@ def delete_folders(
 
         yield TransferEvent(action="PHASE", source=f"Deleting DCIM/{folder_name} ..."), stats
 
-        for phone_file in folder_files.get(folder_name, []):
+        files = folder_files.get(folder_name, [])
+        try:
+            _remove_folder_content(device, folder_name, folder_path)
+            clear_folder_cache()
+            stats.files_deleted += len(files)
+            stats.folders_deleted += 1
+            yield TransferEvent(action="DELETE FOLDER", source=f"DCIM/{folder_name}"), stats
+            continue
+        except Exception:
+            pass
+
+        for phone_file in files:
             if is_cancelled(should_stop):
                 yield TransferEvent(
                     action="STOPPED",
@@ -108,10 +144,7 @@ def delete_folders(
                 skip_screenshots=skip_screenshots,
             )
             try:
-                content = win_access.get_content_from_device_path(device, phone_file.content_path)
-                if content is None:
-                    raise FileNotFoundError(phone_file.content_path)
-                content.remove()
+                _remove_file_content(device, phone_file)
                 stats.files_deleted += 1
                 delete_reason = "filtered file removed before folder delete" if reason else ""
                 yield TransferEvent(
@@ -128,11 +161,8 @@ def delete_folders(
                 ), stats
 
         try:
-            folder = win_access.get_content_from_device_path(device, folder_path)
-            if folder is not None:
-                folder.remove()
-            else:
-                delete_folder(device, folder_name)
+            _remove_folder_content(device, folder_name, folder_path)
+            clear_folder_cache()
             stats.folders_deleted += 1
             yield TransferEvent(action="DELETE FOLDER", source=f"DCIM/{folder_name}"), stats
         except Exception as exc:

@@ -18,7 +18,7 @@ from transfer.filters import (
 from transfer.locate import find_transferred_path
 from transfer.preview import list_transfer_candidates
 from transfer.datetime_meta import capture_datetime_from_filename, resolve_capture_datetime
-from transfer.errors import is_disk_full_error, is_resource_in_use_error
+from transfer.errors import is_device_unreachable_error, is_disk_full_error, is_resource_in_use_error
 from transfer.events import TransferEvent
 from transfer.importer import ImportStats, import_files
 from transfer.filters import is_video_file
@@ -357,6 +357,50 @@ class TestDiskFull(unittest.TestCase):
         self.assertEqual(events[-1].action, "SUMMARY")
         self.assertIn("target drive is full", events[-1].source)
 
+    def test_import_stops_after_device_unreachable(self) -> None:
+        dt = datetime(2026, 6, 8, 19, 14, 27)
+        phone_files = [
+            PhoneFile(
+                content_path="dev/storage/DCIM/Camera/IMG_0001.jpg",
+                display_path="DCIM/Camera/IMG_0001.jpg",
+                filename="IMG_0001.jpg",
+                size=100,
+                date_modified=dt,
+                folder_path="dev/storage/DCIM/Camera",
+            ),
+            PhoneFile(
+                content_path="dev/storage/DCIM/Camera/IMG_0002.jpg",
+                display_path="DCIM/Camera/IMG_0002.jpg",
+                filename="IMG_0002.jpg",
+                size=100,
+                date_modified=dt,
+                folder_path="dev/storage/DCIM/Camera",
+            ),
+        ]
+
+        def fake_download(_device, _content_path, _dest_path) -> None:
+            raise OSError("Error getting file': The device is unreachable.")
+
+        self.assertTrue(is_device_unreachable_error(OSError("The device is unreachable.")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = TransferSettings(dest_root=Path(tmp))
+            with (
+                patch("transfer.importer.mtp_path", return_value="dev/storage/DCIM/Camera"),
+                patch("transfer.importer.iter_folder_files", return_value=phone_files),
+                patch("transfer.importer.download_to_path", side_effect=fake_download),
+            ):
+                events = [
+                    event
+                    for event, _stats in import_files(object(), ["Camera"], settings)
+                ]
+
+        actions = [event.action for event in events]
+        self.assertIn("STOPPED", actions)
+        self.assertEqual(actions.count("ERROR"), 1)
+        self.assertIn("phone unreachable", events[-1].source)
+        self.assertIn("not attempted 1", events[-1].source)
+
 
 class TestEvents(unittest.TestCase):
     def test_error_includes_planned_destination(self) -> None:
@@ -449,6 +493,135 @@ class TestDelete(unittest.TestCase):
         queue = next(event for event in events if event.action == "QUEUE")
         self.assertEqual(queue.reason, "1")
         self.assertEqual(events[-1].action, "SUMMARY")
+
+    def test_delete_folders_fast_path_removes_folder_once(self) -> None:
+        dt = datetime(2026, 6, 8, 19, 14, 27)
+        file_content_a = MagicMock()
+        file_content_b = MagicMock()
+        camera_files = [
+            PhoneFile(
+                content_path="dev/storage/DCIM/Camera/a.jpg",
+                display_path="DCIM/Camera/a.jpg",
+                filename="a.jpg",
+                size=1,
+                date_modified=dt,
+                folder_path="dev/storage/DCIM/Camera",
+                content=file_content_a,
+            ),
+            PhoneFile(
+                content_path="dev/storage/DCIM/Camera/b.jpg",
+                display_path="DCIM/Camera/b.jpg",
+                filename="b.jpg",
+                size=2,
+                date_modified=dt,
+                folder_path="dev/storage/DCIM/Camera",
+                content=file_content_b,
+            ),
+        ]
+        folder_content = MagicMock()
+
+        with (
+            patch(
+                "transfer.phone_cleanup.resolve_folder_path",
+                return_value="path/Camera",
+            ),
+            patch(
+                "transfer.phone_cleanup.iter_folder_files",
+                return_value=camera_files,
+            ),
+            patch(
+                "transfer.phone_cleanup.win_access.get_content_from_device_path",
+                return_value=folder_content,
+            ) as mock_get_content,
+        ):
+            results = list(
+                delete_folders(
+                    object(),
+                    ["Camera"],
+                    skip_trashed=True,
+                    skip_thumbnails=True,
+                    skip_screenshots=True,
+                )
+            )
+
+        events = [event for event, _stats in results]
+        final_stats = results[-1][1]
+        self.assertEqual(final_stats.files_deleted, 2)
+        self.assertEqual(final_stats.folders_deleted, 1)
+        self.assertEqual(final_stats.errors, 0)
+        folder_content.remove.assert_called_once_with()
+        file_content_a.remove.assert_not_called()
+        file_content_b.remove.assert_not_called()
+        mock_get_content.assert_called_once()
+        actions = [event.action for event in events]
+        self.assertEqual(actions, ["QUEUE", "PHASE", "DELETE FOLDER", "SUMMARY"])
+
+    def test_delete_folders_falls_back_to_cached_file_handles(self) -> None:
+        dt = datetime(2026, 6, 8, 19, 14, 27)
+        file_content_a = MagicMock()
+        file_content_b = MagicMock()
+        camera_files = [
+            PhoneFile(
+                content_path="dev/storage/DCIM/Camera/a.jpg",
+                display_path="DCIM/Camera/a.jpg",
+                filename="a.jpg",
+                size=1,
+                date_modified=dt,
+                folder_path="dev/storage/DCIM/Camera",
+                content=file_content_a,
+            ),
+            PhoneFile(
+                content_path="dev/storage/DCIM/Camera/b.jpg",
+                display_path="DCIM/Camera/b.jpg",
+                filename="b.jpg",
+                size=2,
+                date_modified=dt,
+                folder_path="dev/storage/DCIM/Camera",
+                content=file_content_b,
+            ),
+        ]
+        folder_content = MagicMock()
+        folder_content.remove.side_effect = [IOError("not empty"), None]
+
+        with (
+            patch(
+                "transfer.phone_cleanup.resolve_folder_path",
+                return_value="path/Camera",
+            ),
+            patch(
+                "transfer.phone_cleanup.iter_folder_files",
+                return_value=camera_files,
+            ),
+            patch(
+                "transfer.phone_cleanup.win_access.get_content_from_device_path",
+                return_value=folder_content,
+            ) as mock_get_content,
+        ):
+            results = list(
+                delete_folders(
+                    object(),
+                    ["Camera"],
+                    skip_trashed=True,
+                    skip_thumbnails=True,
+                    skip_screenshots=True,
+                )
+            )
+
+        events = [event for event, _stats in results]
+        final_stats = results[-1][1]
+        self.assertEqual(final_stats.files_deleted, 2)
+        self.assertEqual(final_stats.folders_deleted, 1)
+        self.assertEqual(final_stats.errors, 0)
+        file_content_a.remove.assert_called_once_with()
+        file_content_b.remove.assert_called_once_with()
+        self.assertEqual(folder_content.remove.call_count, 2)
+        # Only called twice for the folder path itself, never for individual files.
+        self.assertEqual(mock_get_content.call_count, 2)
+        mock_get_content.assert_called_with(unittest.mock.ANY, "path/Camera")
+        self.assertEqual(
+            [event.action for event in events],
+            ["QUEUE", "PHASE", "DELETE", "DELETE", "DELETE FOLDER", "SUMMARY"],
+        )
 
 
 class TestImportStop(unittest.TestCase):
@@ -649,6 +822,71 @@ class TestSettings(unittest.TestCase):
         fp_a = settings_fingerprint(settings_a, "Pixel 7 Pro", ["Camera"])
         fp_b = settings_fingerprint(settings_b, "Pixel 7 Pro", ["Camera"])
         self.assertNotEqual(fp_a, fp_b)
+
+
+class TestMtpClientAndDiskCheck(unittest.TestCase):
+    def test_reset_device_cache_resets_com_and_clears_folder_cache(self) -> None:
+        from transfer import mtp_client
+
+        mtp_client._folder_files_cache[(1, "dev", "Camera")] = []
+        with patch("transfer.mtp_client.win_access.reset_com_state") as mock_reset:
+            mtp_client.reset_device_cache()
+
+        mock_reset.assert_called_once_with()
+        self.assertEqual(mtp_client._folder_files_cache, {})
+
+    def test_get_devices_resets_com_and_retries_on_oserror(self) -> None:
+        from transfer import mtp_client
+
+        sentinel = object()
+        mtp_client._cached_devices = None
+        mtp_client._cache_thread_id = None
+        try:
+            with (
+                patch(
+                    "transfer.mtp_client.win_access.get_portable_devices",
+                    side_effect=[
+                        OSError("Error getting list of devices: The handle is invalid."),
+                        [sentinel],
+                    ],
+                ) as mock_get,
+                patch("transfer.mtp_client.win_access.reset_com_state") as mock_reset,
+            ):
+                devices = mtp_client.get_devices()
+        finally:
+            mtp_client._cached_devices = None
+            mtp_client._cache_thread_id = None
+
+        self.assertEqual(devices, [sentinel])
+        self.assertEqual(mock_get.call_count, 2)
+        mock_reset.assert_called_once_with()
+
+    def test_download_to_path_uses_cached_content_handle(self) -> None:
+        from transfer.mtp_client import download_to_path
+
+        mock_content = MagicMock()
+        with patch(
+            "transfer.mtp_client.win_access.get_content_from_device_path"
+        ) as mock_lookup:
+            download_to_path(object(), "dev/storage/DCIM/Camera/a.jpg", Path("out.jpg"), content=mock_content)
+
+        mock_lookup.assert_not_called()
+        mock_content.download_file.assert_called_once_with("out.jpg")
+
+    def test_check_free_disk_space(self) -> None:
+        from collections import namedtuple
+        from transfer.importer import _check_free_disk_space
+
+        Usage = namedtuple("Usage", ["total", "used", "free"])
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "nested"
+            with patch("transfer.importer.shutil.disk_usage", return_value=Usage(1000, 900, 100)):
+                warning = _check_free_disk_space(dest, 200)
+                ok = _check_free_disk_space(dest, 50)
+
+        self.assertIsNotNone(warning)
+        self.assertIn("Low disk space", warning)
+        self.assertIsNone(ok)
 
 
 if __name__ == "__main__":

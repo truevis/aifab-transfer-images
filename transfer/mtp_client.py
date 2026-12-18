@@ -17,6 +17,7 @@ WPD_CONTENT_TYPE_DIRECTORY = 1
 
 _cached_devices: list[Any] | None = None
 _cache_thread_id: int | None = None
+_folder_files_cache: dict[tuple[int, str, str], list[PhoneFile]] = {}
 
 
 @dataclass
@@ -36,6 +37,12 @@ class PhoneFile:
     size: int
     date_modified: datetime
     folder_path: str
+    content: Any = None
+
+
+def clear_folder_cache() -> None:
+    """Drop cached folder file listings."""
+    _folder_files_cache.clear()
 
 
 def reset_device_cache(*, close_sessions: bool = False) -> None:
@@ -52,6 +59,8 @@ def reset_device_cache(*, close_sessions: bool = False) -> None:
                 pass
     _cached_devices = None
     _cache_thread_id = None
+    clear_folder_cache()
+    win_access.reset_com_state()
 
 
 def get_devices() -> list[Any]:
@@ -64,7 +73,11 @@ def get_devices() -> list[Any]:
         _cache_thread_id = None
         win_access.reset_com_state()
     if _cached_devices is None:
-        _cached_devices = win_access.get_portable_devices()
+        try:
+            _cached_devices = win_access.get_portable_devices()
+        except OSError:
+            win_access.reset_com_state()
+            _cached_devices = win_access.get_portable_devices()
         _cache_thread_id = thread_id
     return _cached_devices
 
@@ -95,8 +108,15 @@ def close_device(device: Any) -> None:
     del device
 
 
-def download_to_path(device: Any, content_path: str, output_path: Path) -> None:
-    content = win_access.get_content_from_device_path(device, content_path)
+def download_to_path(
+    device: Any,
+    content_path: str,
+    output_path: Path,
+    *,
+    content: Any = None,
+) -> None:
+    if content is None:
+        content = win_access.get_content_from_device_path(device, content_path)
     if content is None:
         raise FileNotFoundError(f"MTP file not found: {content_path}")
     content.download_file(str(output_path))
@@ -172,16 +192,34 @@ def _walk_mtp_files(device: Any, dir_path: str, storage_name: str, folder_path: 
                 size=child.size,
                 date_modified=child.date_modified,
                 folder_path=folder_path,
+                content=child,
             )
 
 
-def iter_folder_files(device: Any, folder_name: str) -> Iterator[PhoneFile]:
+def iter_folder_files(
+    device: Any,
+    folder_name: str,
+    *,
+    use_cache: bool = True,
+) -> Iterator[PhoneFile]:
+    cache_key = (
+        threading.get_ident(),
+        str(getattr(device, "devicename", "")),
+        folder_name,
+    )
+    if use_cache and cache_key in _folder_files_cache:
+        yield from _folder_files_cache[cache_key]
+        return
+
     storage = _pick_storage(device)
     root_path = mtp_path(device, "DCIM", folder_name)
     if win_access.get_content_from_device_path(device, root_path) is None:
         return
 
-    yield from _walk_mtp_files(device, root_path, storage.name, root_path)
+    files = list(_walk_mtp_files(device, root_path, storage.name, root_path))
+    if use_cache:
+        _folder_files_cache[cache_key] = files
+    yield from files
 
 
 def delete_folder(device: Any, folder_name: str) -> None:

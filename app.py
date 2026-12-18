@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import tkinter as tk
 from datetime import timedelta
 from pathlib import Path
@@ -10,7 +11,7 @@ from tkinter import filedialog
 
 import streamlit as st
 
-from transfer.errors import is_disk_full_error
+from transfer.errors import is_device_unreachable_error, is_disk_full_error
 from transfer.events import TransferEvent
 from transfer.importer import ImportStats, import_files
 from transfer.mtp_client import (
@@ -140,6 +141,7 @@ def _render_operation_actions(
     folders: list[str],
     settings: TransferSettings,
     device_name: str,
+    auto_verify: bool = True,
 ) -> None:
     """Start/stop/verify/delete controls — must live inside the operation fragment."""
     running = _operation_running()
@@ -153,13 +155,8 @@ def _render_operation_actions(
                     folders,
                     settings,
                     device_name,
+                    auto_verify,
                 )
-        if st.button(
-            "Stop Import",
-            key="stop_import",
-            disabled=_stop_disabled_for("_import_worker"),
-        ):
-            _request_stop()
         if st.button("Preview transfer list", key="preview_transfer", disabled=running):
             st.session_state.operation_error = None
             if _require_device_and_folders(folders):
@@ -170,12 +167,6 @@ def _render_operation_actions(
                     settings,
                     device_name,
                 )
-        if st.button(
-            "Stop Preview",
-            key="stop_preview",
-            disabled=_stop_disabled_for("_preview_worker"),
-        ):
-            _request_stop()
         if st.button("Verify Transfer", key="verify_transfer", disabled=running):
             st.session_state.operation_error = None
             if _require_device_and_folders(folders):
@@ -186,12 +177,6 @@ def _render_operation_actions(
                     settings,
                     device_name,
                 )
-        if st.button(
-            "Stop Verify",
-            key="stop_verify",
-            disabled=_stop_disabled_for("_verify_worker"),
-        ):
-            _request_stop()
         delete_confirmed = st.checkbox(
             "I confirm these folders are backed up and should be deleted from the phone",
             value=False,
@@ -213,9 +198,9 @@ def _render_operation_actions(
                     settings,
                 )
         if st.button(
-            "Stop Delete",
-            key="stop_delete",
-            disabled=_stop_disabled_for("_delete_worker"),
+            "Stop",
+            key="stop_operation",
+            disabled=not running,
         ):
             _request_stop()
     delete_reason = _delete_disabled_reason(
@@ -247,6 +232,7 @@ def _poll_operation_and_actions(
     folders: list[str],
     settings: TransferSettings,
     device_name: str,
+    auto_verify: bool = True,
 ) -> bool:
     """Sync worker UI, reclaim finished ops, render actions. True if just finished."""
     op = st.session_state.get("operation_control")
@@ -259,7 +245,9 @@ def _poll_operation_and_actions(
 
     # Buttons live here so run_every re-enables them when a worker finishes
     # without depending on a full-app st.rerun() to rewrite outside widgets.
-    _render_operation_actions(device_index, folders, settings, device_name)
+    _render_operation_actions(
+        device_index, folders, settings, device_name, auto_verify=auto_verify
+    )
     return finished_now
 
 
@@ -273,6 +261,7 @@ def _operation_monitor(
     folders: list[str],
     settings: TransferSettings,
     device_name: str,
+    auto_verify: bool = True,
 ) -> None:
     """Poll workers and keep action buttons in sync with running state."""
     finished_now = _poll_operation_and_actions(
@@ -284,6 +273,7 @@ def _operation_monitor(
         folders,
         settings,
         device_name,
+        auto_verify=auto_verify,
     )
     if finished_now and _fragment_only_run():
         # Refresh metrics / log / errors rendered outside this fragment.
@@ -481,9 +471,15 @@ def _render_rename_settings() -> tuple[bool, str]:
     return rename_enabled, DEFAULT_TEMPLATE
 
 
-def _render_import_settings() -> bool:
+def _render_import_settings() -> tuple[bool, bool]:
     st.subheader("Import options")
-    return st.checkbox("Skip existing files", value=True, key="skip_existing")
+    skip_existing = st.checkbox("Skip existing files", value=True, key="skip_existing")
+    auto_verify = st.checkbox(
+        "Auto-verify after import",
+        value=True,
+        key="auto_verify_after_import",
+    )
+    return skip_existing, auto_verify
 
 
 def _build_settings(
@@ -536,6 +532,33 @@ def _import_activity_detail(event: TransferEvent) -> str:
     return _import_event_detail(event)
 
 
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 ** 2:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 ** 3:
+        return f"{num_bytes / (1024 ** 2):.1f} MB"
+    return f"{num_bytes / (1024 ** 3):.2f} GB"
+
+
+def _format_import_rate(stats: ImportStats, elapsed_sec: float) -> str:
+    if stats.bytes_copied <= 0 or elapsed_sec <= 0:
+        return ""
+    rate = stats.bytes_copied / elapsed_sec
+    copied_str = _format_bytes(stats.bytes_copied)
+    total_str = _format_bytes(max(stats.total_bytes, stats.bytes_copied))
+    rate_str = f"{rate / (1024 ** 2):.1f} MB/s"
+    remaining_bytes = max(stats.total_bytes - stats.bytes_copied, 0)
+    if remaining_bytes > 0 and rate > 0:
+        eta_sec = int(remaining_bytes / rate)
+        mins, secs = divmod(eta_sec, 60)
+        hours, mins = divmod(mins, 60)
+        eta_str = f"{hours}h {mins}m" if hours else (f"{mins}m {secs}s" if mins else f"{secs}s")
+        return f"{copied_str} / {total_str} • {rate_str} • ~{eta_str} left"
+    return f"{copied_str} / {total_str} • {rate_str}"
+
+
 def _import_progress_text(
     event: TransferEvent,
     stats: ImportStats,
@@ -543,10 +566,14 @@ def _import_progress_text(
     total_files: int,
     folders_scanned: int,
     folder_count: int,
+    elapsed_sec: float = 0.0,
 ) -> tuple[float, str]:
     detail = _import_activity_detail(event)
     if total_files > 0 and event.action in {"COPY", "SKIP", "ERROR", "STOPPED", "RETRY"}:
         fraction = min(stats.scanned / total_files, 1.0)
+        rate_suffix = _format_import_rate(stats, elapsed_sec)
+        if rate_suffix:
+            return fraction, f"{stats.scanned}/{total_files} • {rate_suffix} — {detail}"
         return fraction, f"{stats.scanned}/{total_files} — {detail}"
     if event.action == "QUEUE":
         return 0.0, detail
@@ -604,6 +631,7 @@ def _update_import_operation(
     total_files: int,
     folders_scanned: int,
     folder_count: int,
+    elapsed_sec: float = 0.0,
 ) -> None:
     fraction, progress_text = _import_progress_text(
         event,
@@ -611,6 +639,7 @@ def _update_import_operation(
         total_files=total_files,
         folders_scanned=folders_scanned,
         folder_count=folder_count,
+        elapsed_sec=elapsed_sec,
     )
     op.import_stats = stats
     op.set_activity(
@@ -630,9 +659,11 @@ def _import_worker(
     folders: list[str],
     settings: TransferSettings,
     device_name: str,
+    auto_verify: bool = True,
 ) -> None:
     _append_op_event(op, TransferEvent(action="PHASE", source="--- Import started ---"))
     op.import_stats = ImportStats()
+    started_at = time.monotonic()
     op.set_activity(
         mode=ACTIVITY_IMPORTING,
         label="Importing files",
@@ -650,8 +681,10 @@ def _import_worker(
         folder_count = len(folders)
         last_event = TransferEvent(action="PHASE", source="Import complete")
         disk_full_stopped = False
+        device_lost = False
         user_cancelled = False
         disk_full_message = ""
+        device_lost_message = ""
 
         for event, stats in import_files(
             device,
@@ -666,11 +699,17 @@ def _import_worker(
                 if is_disk_full_error(event.reason):
                     disk_full_stopped = True
                     disk_full_message = event.reason or ""
+                elif is_device_unreachable_error(event.reason):
+                    device_lost = True
+                    device_lost_message = event.reason or ""
                 elif event.reason == "cancelled by user":
                     user_cancelled = True
             elif event.action == "ERROR" and is_disk_full_error(event.reason):
                 disk_full_stopped = True
                 disk_full_message = event.reason or ""
+            elif event.action == "ERROR" and is_device_unreachable_error(event.reason):
+                device_lost = True
+                device_lost_message = event.reason or ""
 
             if event.action == "QUEUE":
                 total_files = int(event.reason or 0)
@@ -688,6 +727,7 @@ def _import_worker(
                 total_files=total_files,
                 folders_scanned=folders_scanned,
                 folder_count=folder_count,
+                elapsed_sec=time.monotonic() - started_at,
             )
 
         if user_cancelled:
@@ -700,6 +740,23 @@ def _import_worker(
                 progress_text="Import stopped by user",
                 show_progress=False,
                 outcome="stopped",
+            )
+        elif device_lost:
+            op.invalidate_verify = True
+            op.set_activity(
+                mode=ACTIVITY_IDLE,
+                label="Import stopped",
+                detail="Phone unreachable — reconnect it, then run import again.",
+                progress=min(stats.scanned / max(total_files, 1), 1.0),
+                progress_text="Import stopped — phone unreachable",
+                show_progress=False,
+                outcome="error",
+            )
+            op.error = (
+                "The phone dropped off during import, so the rest of the queue was not tried. "
+                "Unlock the phone, keep the screen on, confirm File transfer mode, click "
+                "**Refresh devices**, then **Start Import** again. Files already copied are skipped.\n\n"
+                f"Details: {device_lost_message}"
             )
         elif disk_full_stopped:
             op.invalidate_verify = True
@@ -717,6 +774,17 @@ def _import_worker(
                 "Free space on the target drive, then run **Preview transfer list** "
                 "and **Start Import** again to copy remaining files.\n\n"
                 f"Details: {disk_full_message}"
+            )
+        elif not auto_verify:
+            finished_with_errors = stats.errors > 0
+            op.set_activity(
+                mode=ACTIVITY_IDLE,
+                label="Import finished with errors" if finished_with_errors else "Import complete",
+                detail=_import_activity_detail(last_event),
+                progress=1.0,
+                progress_text="Import finished with errors" if finished_with_errors else "Import complete",
+                show_progress=False,
+                outcome="error" if finished_with_errors else "success",
             )
         else:
             verify_status, missing_count, verify_cancelled = _verify_and_store(
@@ -750,17 +818,19 @@ def _import_worker(
                     outcome="success",
                 )
             else:
+                finished_with_errors = stats.errors > 0
                 op.set_activity(
                     mode=ACTIVITY_IDLE,
-                    label="Import complete",
+                    label="Import finished with errors" if finished_with_errors else "Import complete",
                     detail=(
                         f"{_import_activity_detail(last_event)} "
-                        f"Verify found {missing_count} file(s) missing at destination."
+                        f"Verify found {missing_count} file(s) missing at destination. "
+                        "Delete stays blocked until those files are copied."
                     ),
                     progress=1.0,
-                    progress_text="Import complete",
+                    progress_text="Import finished with errors" if finished_with_errors else "Import complete",
                     show_progress=False,
-                    outcome="warning",
+                    outcome="error" if finished_with_errors else "warning",
                 )
     except OSError as exc:
         op.invalidate_verify = True
@@ -957,18 +1027,20 @@ def _delete_worker(
                     outcome=None,
                 )
                 continue
-            if event.action in {"DELETE", "ERROR"}:
-                processed += 1
+            if event.action in {"DELETE", "DELETE FOLDER", "ERROR"}:
+                processed = stats.files_deleted + stats.errors
                 fraction = min(processed / max(total_files, 1), 1.0)
+                action_label = (
+                    f"Deleted {event.source}"
+                    if event.action == "DELETE FOLDER"
+                    else f"Deleting {Path(event.source).name}"
+                )
                 op.set_activity(
                     mode=ACTIVITY_DELETING,
                     label="Deleting from phone",
-                    detail=f"Deleting {Path(event.source).name}",
+                    detail=action_label,
                     progress=fraction,
-                    progress_text=(
-                        f"{processed}/{total_files} — "
-                        f"Deleting {Path(event.source).name}"
-                    ),
+                    progress_text=f"{processed}/{total_files} — {action_label}",
                     show_progress=True,
                     outcome=None,
                 )
@@ -1193,11 +1265,6 @@ def _request_stop() -> None:
         op.request_stop()
 
 
-def _stop_disabled_for(worker_name: str) -> bool:
-    op = st.session_state.get("operation_control")
-    return not (op and op.running and op.kind == worker_name)
-
-
 def _render_transfer_candidates(current_fingerprint: str) -> None:
     if not st.session_state.preview_fingerprint:
         return
@@ -1287,7 +1354,7 @@ def main() -> None:
         )
         dest_root = _render_destination_settings()
         rename_enabled, rename_template = _render_rename_settings()
-        skip_existing = _render_import_settings()
+        skip_existing, auto_verify = _render_import_settings()
         _render_about()
 
     settings = _build_settings(
@@ -1331,6 +1398,7 @@ def main() -> None:
         folders,
         settings,
         device_name,
+        auto_verify=auto_verify,
     )
     if st.session_state.get("operation_error"):
         st.error(st.session_state.operation_error)

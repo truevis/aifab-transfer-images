@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from transfer.datetime_meta import resolve_capture_datetime
-from transfer.errors import DiskFullError, is_disk_full_error, is_resource_in_use_error
+from transfer.errors import (
+    DeviceUnreachableError,
+    DiskFullError,
+    is_device_unreachable_error,
+    is_disk_full_error,
+    is_resource_in_use_error,
+)
 from transfer.events import TransferEvent
 from transfer.filters import filter_reason
 from transfer.mtp_client import PhoneFile, download_to_path, iter_folder_files, mtp_path
@@ -32,6 +38,32 @@ class ImportStats:
     skipped_existing: int = 0
     skipped_filter: int = 0
     errors: int = 0
+    bytes_copied: int = 0
+    total_bytes: int = 0
+
+
+def _check_free_disk_space(dest_root: Path, needed_bytes: int) -> str | None:
+    """Return a warning if destination drive free space is below needed_bytes."""
+    if needed_bytes <= 0:
+        return None
+    anchor = dest_root
+    while not anchor.exists():
+        parent = anchor.parent
+        if parent == anchor:
+            return None
+        anchor = parent
+    try:
+        free_bytes = shutil.disk_usage(anchor).free
+    except OSError:
+        return None
+    if needed_bytes > free_bytes:
+        needed_gb = needed_bytes / (1024 ** 3)
+        free_gb = free_bytes / (1024 ** 3)
+        return (
+            f"Low disk space on {anchor}: {free_gb:.2f} GB free, "
+            f"~{needed_gb:.2f} GB queued"
+        )
+    return None
 
 
 def import_files(
@@ -95,6 +127,15 @@ def import_files(
         pending.extend(folder_files)
 
     pending.sort(key=lambda phone_file: phone_file.date_modified, reverse=True)
+    stats.total_bytes = sum(max(phone_file.size, 0) for phone_file in pending)
+
+    disk_warning = _check_free_disk_space(settings.dest_root, stats.total_bytes)
+    if disk_warning:
+        yield TransferEvent(
+            action="WARN",
+            source=str(settings.dest_root),
+            reason=disk_warning,
+        ), stats
 
     yield TransferEvent(
         action="QUEUE",
@@ -104,6 +145,7 @@ def import_files(
 
     stopped_reason = ""
     user_cancelled = False
+    device_lost = False
     try:
         for phone_file in pending:
             if is_cancelled(should_stop):
@@ -124,12 +166,32 @@ def import_files(
             source="Import stopped",
             reason=stopped_reason,
         ), stats
+    except DeviceUnreachableError as exc:
+        device_lost = True
+        stopped_reason = str(exc)
+        remaining = len(pending) - stats.scanned
+        yield TransferEvent(
+            action="STOPPED",
+            source="Import stopped",
+            reason=(
+                f"phone unreachable — {remaining} file(s) not attempted. {stopped_reason}"
+            ),
+        ), stats
 
     if user_cancelled:
         summary = (
             f"Import stopped by user — copied {stats.copied}, "
             f"skipped existing {stats.skipped_existing}, "
             f"skipped filter {stats.skipped_filter}, errors {stats.errors}"
+        )
+    elif device_lost:
+        remaining = max(len(pending) - stats.scanned, 0)
+        summary = (
+            f"Import stopped — phone unreachable. "
+            f"Copied {stats.copied}, skipped existing {stats.skipped_existing}, "
+            f"skipped filter {stats.skipped_filter}, errors {stats.errors}, "
+            f"not attempted {remaining}. Reconnect the phone and run import again; "
+            f"files already copied are skipped."
         )
     elif stopped_reason:
         summary = (
@@ -216,7 +278,15 @@ def _process_file(
 
         for attempt in range(RESOURCE_IN_USE_MAX_ATTEMPTS):
             try:
-                download_to_path(device, phone_file.content_path, temp_path)
+                if phone_file.content is not None:
+                    download_to_path(
+                        device,
+                        phone_file.content_path,
+                        temp_path,
+                        content=phone_file.content,
+                    )
+                else:
+                    download_to_path(device, phone_file.content_path, temp_path)
                 break
             except Exception as exc:
                 if (
@@ -259,6 +329,7 @@ def _process_file(
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(temp_path), dest)
         stats.copied += 1
+        stats.bytes_copied += max(phone_file.size, 0)
         yield TransferEvent(
             action="COPY",
             source=phone_file.display_path,
@@ -277,3 +348,5 @@ def _process_file(
         ), stats
         if is_disk_full_error(exc):
             raise DiskFullError(reason) from exc
+        if is_device_unreachable_error(exc):
+            raise DeviceUnreachableError(reason) from exc
